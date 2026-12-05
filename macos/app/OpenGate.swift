@@ -192,11 +192,29 @@ final class Runner: ObservableObject {
     }
 }
 
+/// The tool's output in a real scrolling text view: it stays inside its frame and follows the last line.
+struct LogView: NSViewRepresentable {
+    let text: String
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        let view = scroll.documentView as! NSTextView
+        view.isEditable = false
+        view.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        view.textContainerInset = NSSize(width: 6, height: 6)
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let view = scroll.documentView as! NSTextView
+        guard view.string != text else { return }
+        view.string = text
+        view.scrollToEndOfDocument(nil)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var runner: Runner
     @AppStorage("size") private var size: Size = .full
     @State private var dry = false
-    @State private var showLog = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -235,19 +253,10 @@ struct ContentView: View {
                 Toggle("Dry run", isOn: $dry).help("Shows the steps without sending anything. Needs no camera and no admin rights.")
             }.disabled(runner.busy)
             status
-            DisclosureGroup("What the tool printed", isExpanded: $showLog) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(runner.log.isEmpty ? " " : runner.log)
-                            .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                        Color.clear.frame(height: 1).id("end")
-                    }
-                    .frame(minHeight: 220)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .onChange(of: runner.log) { _ in proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
+            Text("What the tool printed").font(.caption).foregroundStyle(.secondary)
+            LogView(text: runner.log)
+                .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
             HStack {
                 Button("Open results folder") { NSWorkspace.shared.open(URL(fileURLWithPath: runner.kit.results)) }.controlSize(.small)
                 Spacer()
