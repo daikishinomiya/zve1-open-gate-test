@@ -555,6 +555,9 @@ def main():
     ap.add_argument("--hevc", action="store_true", help="with an open-gate apply or put back: also the HEVC step (H19 / H20: the menu entry XAVC S 4K 25p 100M 4:2:0 8-bit records HEVC 4:2:0 10-bit; "
                                                         "it ran on a PAL camera with the default state) in the same session. Put back an apply made with --hevc with --hevc")
     ap.add_argument("--selftest", action="store_true", help="each step's self-test on the simulated camera, then the whole plan as one simulated session; nothing is sent")
+    ap.add_argument("--firmware-shown", help="the firmware version the camera's menu shows (Setup, Version), given here instead of typed at the question; "
+                                              "the read-only check still compares the camera's own files with the %s update" % FIRMWARE)
+    ap.add_argument("--yes", action="store_true", help="do not ask for the typed YES before writing to the camera's memory: starting the launcher is the confirmation")
     ap.add_argument("--no-auto-putback", action="store_true", help="one session only: if a step of an apply stops, do NOT put back the steps written before it (the behaviour before 2026-12-05)")
     ap.add_argument("--skip-system-check", action="store_true", help="do not compare the camera's system (NTSC / PAL), as the read-only check shows it, with the form's sensor step")
     ap.add_argument("--replug", action="store_true", help="the old way: each step in its own USB session, with an unplug and replug of the cable in between "
@@ -709,9 +712,13 @@ def main():
         say("Before you go on: shooting mode stills and a charged battery.")
     else:
         say("Before you go on: a charged battery." + (" Press C2 until the rear screen is back at 3:2." if a.what != "screen" and with_screen else ""))
-    if input("Firmware version in the camera's menu: ").strip() != FIRMWARE:
+    if a.firmware_shown is not None:
+        say("Firmware version in the camera's menu: %s (given with --firmware-shown)" % a.firmware_shown)
+    if (a.firmware_shown if a.firmware_shown is not None else input("Firmware version in the camera's menu: ")).strip() != FIRMWARE:
         raise SystemExit("Not %s. Nothing was sent." % FIRMWARE)
-    if input("Type YES to write to the camera's memory: ").strip() != "YES":
+    if a.yes:
+        say("Writing to the camera's memory without the typed YES (--yes).")
+    elif input("Type YES to write to the camera's memory: ").strip() != "YES":
         raise SystemExit("Not confirmed. Nothing was sent.")
     if not a.replug:
         one_session_apply(a.what, plan, applying, new_state, undo=undo, gate=gate)
