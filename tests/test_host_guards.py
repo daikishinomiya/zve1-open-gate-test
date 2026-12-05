@@ -166,5 +166,36 @@ class PutBackInTheSession(unittest.TestCase):
         self.assertTrue(stopped.endswith("the steps after it were not sent"), stopped)
 
 
+class HotPixelFixInTheSameSession(unittest.TestCase):
+    """--ddx adds the open-gate dead/hot-pixel fix (ddxbase_zv_v1) to an open-gate apply or put back."""
+    TOOL = ROOT / "windows/tools/camera_tests/CT6_memory_read_check/zv_apply.py"
+
+    def plan(self, *args):
+        import subprocess
+        r = subprocess.run([sys.executable, "-I", "-B", str(self.TOOL), *args, "--dry-run"], capture_output=True, text=True, encoding="utf8", errors="replace")
+        order = [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("  ") and ln.split() and ln.split()[0].rstrip(".").isdigit() and ln.split()[0].endswith(".")]
+        return r, order
+
+    def test_the_pal_launchers_plan(self):
+        r, order = self.plan("applypal25", "--active", "--ddx")
+        self.assertEqual(r.returncode, 0, r.stdout[-400:] + r.stderr[-400:])
+        self.assertEqual(order, ["check", "L13", "X5", "L16", "M19", "S16", "C19", "b15", "a16", "b16"])       # the generic READY gate stays first
+        self.assertNotIn("FAIL", r.stdout)
+        r, order = self.plan("putbackpal25", "--active", "--ddx")
+        self.assertEqual(r.returncode, 0, r.stdout[-400:] + r.stderr[-400:])
+        self.assertEqual(order, ["b17", "a17", "C20", "S17", "M20", "L17", "X6", "L14"])
+
+    def test_the_put_back_of_a_stopped_apply_takes_the_commit_word_out_first(self):
+        plan = ("check",) + zv_apply.STEPS["applypal25"] + zv_apply.STEPS["screen"] + zv_apply.STEPS["ddxbase"]
+        undo = zv_apply.undo_map(plan)
+        self.assertEqual([undo[k] for k in reversed(plan) if k in undo][:2], ["b17", "a17"])
+        self.assertNotIn("b15", undo)
+
+    def test_on_its_own_it_keeps_its_own_check_first_and_needs_a_state_for_the_option(self):
+        self.assertEqual(zv_apply.plan_for(zv_apply.STEPS["ddxbase"], True), ("b15", "a16", "b16"))
+        r, _ = self.plan("screen", "--ddx")
+        self.assertNotEqual(r.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

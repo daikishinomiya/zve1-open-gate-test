@@ -420,7 +420,8 @@ def engine(name="one_session", gate=None):
 def plan_for(steps, applying):
     """The steps of one session: an apply (or screen) starts with the read-only check, the READY gate in the same connection."""
     # steps that bring their own stricter read-only check (d36, b15) skip the generic check (which does not know applied open-gate states)
-    return (("check",) if applying and not ({"d36", "b15"} & set(steps)) else ()) + tuple(steps)
+    # (added to an open-gate apply with --ddx, b15 is not the first step: the generic check stays, as the READY gate from stock)
+    return (("check",) if applying and "d36" not in steps and steps[:1] != ("b15",) else ()) + tuple(steps)
 
 
 def offline(mode, plan, one, undo=None, gate=None):
@@ -549,6 +550,8 @@ def main():
     ap.add_argument("--si", action="store_true", help="with apply, applypal25, realrows or realrowspal25 (and their put back): also XAVC S-I 4K at 3840x2560 (I19 / I20; contributed from the FX3 kit, NOT run on a ZV-E1). Not with --no-meta. Never use S-I at 50p / 60p while it is applied (it froze a PAL FX3).")
     ap.add_argument("--active", action="store_true", help="with apply4224, putback4224, realrows or their put back: the sensor step that also covers the SteadyShot Active mode (B5 / B6 for H5 / H6, A5 / A6 for Q5 / Q6; the PAL 4224 state has A5 already). Not run on an NTSC camera yet")
     ap.add_argument("--screen", action="store_true", help="accepted and ignored: the screen steps are part of apply and putback now")
+    ap.add_argument("--ddx", action="store_true", help="with an open-gate apply or its put back: also the open-gate dead/hot-pixel fix ddxbase_zv_v1 (b15, a16, b16; put back b17, a17) in the same session, after the screen steps. "
+                                                       "It ran on one PAL ZV-E1 at 3840x2560 25p (issue 30); at 4224x2816 it is emulated only")
     ap.add_argument("--hevc", action="store_true", help="with an open-gate apply or put back: also the HEVC step (H19 / H20: the menu entry XAVC S 4K 25p 100M 4:2:0 8-bit records HEVC 4:2:0 10-bit; "
                                                         "it ran on a PAL camera with the default state) in the same session. Put back an apply made with --hevc with --hevc")
     ap.add_argument("--selftest", action="store_true", help="each step's self-test on the simulated camera, then the whole plan as one simulated session; nothing is sent")
@@ -573,6 +576,8 @@ def main():
     movie = a.movie_check                            # ZV-E1: off unless asked for
     steps = STEPS[a.what]
     state = a.what in APPLIES or a.what in APPLIES.values()          # an open-gate state or its put back (not the screen steps alone)
+    if a.ddx and not state:
+        raise SystemExit("--ddx goes with an open-gate apply or its put back (ddxbase / ddxbase-putback are the fix on its own). Nothing was sent.")
     if a.hevc and not state:
         raise SystemExit("--hevc goes with an open-gate apply or its put back (hevc25 / hevc25-putback are the HEVC step on its own). Nothing was sent.")
     if a.no_screen and not state and a.what not in HEVC_STATES + BURST_STATES:
@@ -591,6 +596,8 @@ def main():
         steps = steps + ("H19",) if a.what in APPLIES else ("H20",) + steps
     if state and with_screen:
         steps = steps + STEPS["screen"] if a.what in APPLIES else STEPS["screen-putback"] + steps
+    if a.ddx:                                        # cpapp-b.bin code sites of its own; its read-only check b15 comes after the open-gate steps
+        steps = steps + STEPS["ddxbase"] if a.what in APPLIES else STEPS["ddxbase-putback"] + steps
     if a.si:
         si_ok = ("apply", "applypal25", "realrows", "realrowspal25", "putback", "putbackpal25", "realrows-putback", "putbackrealrowspal25")
         if a.what not in si_ok or a.no_meta:
