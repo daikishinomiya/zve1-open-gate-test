@@ -292,8 +292,80 @@ def check_ok(facts):
     return ok, s3.get("verdict", "no verdict")
 
 
-def simulated_check_text():
-    """A READY answer of the read-only check, for the SIMULATED camera only: a stock zvread_v3 check of a 2.02 camera (every identity
+# ------------------------------------------------------------------ host-side guards (2026-12-05): the camera's system, and the put back of a stopped apply
+
+NTSC_SENSOR = ("L5", "H5", "B5")                     # the sensor steps of drive mode 0x8c0 (4K 24p of a 59.94 camera)
+PAL_SENSOR = ("P5", "X5", "Q5", "A5")                # the sensor steps of drive mode 0x820 as a PAL camera holds it (4K 25p)
+PAL_LIKE = 20                                        # of the 70 bytes: a PAL camera differed in 44 (issue 14), a 59.94 camera at stock in none
+PAL_FORMS = {"apply": "applypal25", "apply4224": "apply4224pal25", "realrows": "realrowspal25"}
+SYSTEM_STOP = "the camera's system does not match this form"
+
+
+def record_signature():
+    """(positions, stock bytes, design bytes) of the 70 bytes the 59.94 sensor design ogsq_zv_v2 changes in the stored record of mode 0x8c0."""
+    d = json.loads((HERE.parents[1] / "modding" / "designs" / "ogsq_zv_v2.json").read_text(encoding="utf8"))["stored_record"]
+    stock, new = bytes.fromhex(d["stock"]), bytes.fromhex(d["design"])
+    return [i for i in range(len(stock)) if stock[i] != new[i]], stock, new
+
+
+def camera_system(s3):
+    """What the read-only check shows about the camera's system: "ntsc", "pal" or None (cannot tell). The check reads the stored
+    drive-parameter record of mode 0x8c0. On a 59.94 camera the 70 bytes the sensor step patches hold the 59.94 values (stock) or the
+    design's; on a PAL camera the record holds the 50 Hz table and 44 of those bytes differ (issue 14), which is why a 59.94 sensor step
+    refuses there. The other bytes of the record are filled at run time and are not looked at."""
+    row = next((r for r in s3.get("coprocessor_sites", []) if r.get("name") == "stored_record"), None)
+    if not row:
+        return None
+    if row.get("state") in ("STOCK", "TARGET"):
+        return "ntsc"
+    try:
+        got = bytes.fromhex(s3.get("stored_record_hex") or "")
+    except ValueError:
+        return None
+    where, stock, new = record_signature()
+    if len(got) != len(stock):
+        return None
+    off = min(sum(1 for i in where if got[i] != ref[i]) for ref in (stock, new))
+    return "ntsc" if off == 0 else "pal" if off >= PAL_LIKE else None
+
+
+def system_gate(plan, what):
+    """check_ok for this plan: READY as check_ok reads it, and the camera's system must not contradict the plan's sensor step. A sensor
+    step of the other system refuses and writes nothing, but only after the steps before it (the raw write buffer, the planes) are
+    written; with this the session stops at the read-only check instead, before anything is written."""
+    want = "ntsc" if any(k in NTSC_SENSOR for k in plan) else "pal" if any(k in PAL_SENSOR for k in plan) else None
+
+    def gate(facts):
+        ok, text = check_ok(facts)
+        if not ok or not want:
+            return ok, text
+        seen = camera_system(facts.get("s3") or {})
+        if seen and seen != want:
+            return False, "%s: %s is for a camera set to %s, and the check reads this one as %s" % (
+                SYSTEM_STOP, what, "NTSC (59.94)" if want == "ntsc" else "PAL", "NTSC (59.94)" if seen == "ntsc" else "PAL")
+        return ok, text
+    return gate
+
+
+def undo_step(k):
+    """The step that puts k back, or None: the same letter one level up (L13 -> L14, M19 -> M20); J19 is put back by K20."""
+    import re
+    m = re.fullmatch(r"([A-Za-z])(\d+)", k)
+    b = {"J19": "K20"}.get(k) or (m and "%s%d" % (m.group(1), int(m.group(2)) + 1))
+    row, back = zv_run.WRITE_STEPS.get(k), zv_run.WRITE_STEPS.get(b)
+    return b if row and back and row[2].startswith("apply") and back[2].startswith("put back") else None
+
+
+def undo_map(plan):
+    """{step: its put back} for an apply plan, or {} if any write step of it has none (then nothing is put back automatically)."""
+    out = {k: undo_step(k) for k in plan if k in zv_run.WRITE_STEPS and not zv_run.WRITE_STEPS[k][2].startswith("check")}
+    return out if out and all(out.values()) else {}
+
+
+def simulated_check_text(pal=False):
+    """pal: the stored record reads as on a PAL camera (the 70 bytes inverted, shown as the helper shows a record that is neither stock
+    nor target), so that a PAL form's own gate passes on the simulated camera.
+    A READY answer of the read-only check, for the SIMULATED camera only: a stock zvread_v3 check of a 2.02 camera (every identity
     file and page the same, every coprocessor, libmpr and av-cam site stock, every guard the same), built from the kit's own tables the
     way tests/test_readonly_preflight.py builds one, and read by the kit's own strict check_result. This computer (and the phone) has no
     emulator, and zv_run's canned answer cannot say READY by design; the real camera answers with the pinned helper's own result."""
@@ -303,14 +375,21 @@ def simulated_check_text():
     for name, digest in spec["id_files"].items():
         rows += ["file %s path %s mapped 0x1000" % (name, name), "  bytes 4096 sha256 %s  SAME as the 2.02 update" % digest]
     rows += ["page %s sha256 %s  SAME as the 2.02 update" % (addr, digest) for addr, digest in spec["id_pages"].items()]
-    rows += ["site %s %s len %d  STOCK" % (s["name"], s["address"], s["length"]) for s in spec["cp_sites"]]
+    where, stock, _ = record_signature()
+    record = bytes(b ^ 0xff if i in where else b for i, b in enumerate(stock))
+    for s in spec["cp_sites"]:
+        if pal and s["name"] == "stored_record":
+            rows += ["site %s %s len %d bytes differing from stock %d  OTHER (not counted: filled at run time)" % (s["name"], s["address"], s["length"], len(where)),
+                     "other stored_record " + record.hex()]
+        else:
+            rows.append("site %s %s len %d  STOCK" % (s["name"], s["address"], s["length"]))
     rows += ["%s bytes %s  STOCK" % (("lm %s at 0x1000" if s["binary"] == "libmpr.so" else "av %s") % s["file_off"], s["old"]) for s in design["patches"]]
     rows += ["guard %s 0x1000 len 16  SAME" % g for g in spec["av_guards"]]
     return ("\n".join(rows + ["VERDICT READY (stock preflight)", "== done"]) + "\n").encode()
 
 
 @contextlib.contextmanager
-def simulated_check():
+def simulated_check(pal=False):
     """While the engine runs the plan on the simulated camera: the check library's simulated result is simulated_check_text(), as
     fx2_batch.py does on the FX2 (also where Unicorn is installed: the map's emulated zvread helper predates the v3 preflight and does not
     give a coherent READY; the camera's own check decides in a live session). zv_run.use() hands zv_run.run_helper to the runner at each
@@ -319,7 +398,7 @@ def simulated_check():
 
     def helper(data):
         if zv_run.WHICH == "check":
-            return simulated_check_text(), "replayed"
+            return simulated_check_text(pal), "replayed"
         return real(data)
     zv_run.run_helper = helper
     try:
@@ -330,10 +409,10 @@ def simulated_check():
             zv_run.R.run_helper = real
 
 
-def engine(name="one_session"):
+def engine(name="one_session", gate=None):
     """one_session.py and this kit's adapter (KitAdapter: steps are zv_run's keys, "check" its read-only check)."""
     import one_session as osn
-    return osn, osn.KitAdapter(zv_run.R, c, zv_run, also_ok=ALSO_OK, check_ok=check_ok, name=name)
+    return osn, osn.KitAdapter(zv_run.R, c, zv_run, also_ok=ALSO_OK, check_ok=gate or check_ok, name=name)
 
 
 def plan_for(steps, applying):
@@ -342,7 +421,7 @@ def plan_for(steps, applying):
     return (("check",) if applying and "d36" not in steps else ()) + tuple(steps)
 
 
-def offline(mode, plan, one):
+def offline(mode, plan, one, undo=None, gate=None):
     """--dry-run or --selftest of each step (zv_run.py), then (one session) the whole plan as ONE session on the simulated camera."""
     for k in plan:
         say()
@@ -352,10 +431,11 @@ def offline(mode, plan, one):
         if r.returncode:
             raise SystemExit("STOP: %s %s failed. Nothing was sent to any device." % (k, mode))
     if one:
-        osn, ad = engine()
-        with simulated_check():
-            libs = osn.libraries(list(plan), ad)
-            good, bad = osn.selftest(list(plan), libs, ad)
+        osn, ad = engine(gate=gate)
+        back = [b for b in (undo or {}).values()]
+        with simulated_check(pal=any(k in PAL_SENSOR for k in plan)):
+            libs = osn.libraries(list(plan) + back, ad)
+            good, bad = osn.selftest(list(plan), libs, ad, undo=undo)
         say()
         for line in good:
             say("PASS  one session: " + line)
@@ -368,7 +448,7 @@ def offline(mode, plan, one):
     say(("Dry run only" if mode == "--dry-run" else "Self-test only") + ": nothing was sent to any device.")
 
 
-def one_session_apply(what, plan, applying, new_state):
+def one_session_apply(what, plan, applying, new_state, undo=None, gate=None):
     """Every step of the plan in ONE USB session. Returns when every step is DONE or NOTHING TO DO (L14: or NOTHING WRITTEN); otherwise
     says what state that leaves and stops (exit code 1)."""
     try:
@@ -377,14 +457,15 @@ def one_session_apply(what, plan, applying, new_state):
         ready = False
     if not ready:
         raise SystemExit("The camera did not show up as a USB drive. Nothing was sent.")
-    osn, ad = engine("zv_one_session_%s" % what.replace("-", "_"))
+    osn, ad = engine("zv_one_session_%s" % what.replace("-", "_"), gate=gate)
+    back = [b for b in (undo or {}).values()]
     say()
     say("All %d steps in ONE USB connection (no replug)%s. Each library is the pinned one; the session stops at the first step that is"
         % (len(plan), ", the read-only check first" if plan[0] == "check" else ""))
     say("not DONE or NOTHING TO DO. Before it, the whole plan runs on the simulated camera, and each library passes its own refusals and self-test.")
-    with simulated_check():
-        libs = osn.libraries(list(plan), ad)
-        res = osn.run_live(list(plan), libs, ad, FIRMWARE, first_clear=last_result_sha(),
+    with simulated_check(pal=any(k in PAL_SENSOR for k in plan)):
+        libs = osn.libraries(list(plan) + back, ad)
+        res = osn.run_live(list(plan), libs, ad, FIRMWARE, first_clear=last_result_sha(), undo=undo,
                            record={"model": zv_run.MODEL, "form": what, "pc": {"platform": platform.platform(), "python": sys.version.split()[0]}})
     rec = res.get("one_session") or {}
     say()
@@ -402,6 +483,16 @@ def one_session_apply(what, plan, applying, new_state):
     say()
     if k is None:
         say("STOPPED before the first step: %s. Nothing was sent." % (res.get("one_session_stop") or "see the lines above"))
+    elif k == "check" and (text or "").startswith(SYSTEM_STOP):
+        pal_camera = what in PAL_FORMS
+        other = PAL_FORMS.get(what) or next((n for n, p in PAL_FORMS.items() if p == what), None)
+        say("STOPPED at the read-only check, before any write: %s." % text)
+        say("Nothing was written. The camera itself is fine: it is at stock, and nothing needs to be put back.")
+        say("This camera is set to %s (Setup, NTSC/PAL Selector; only look, do not switch it: switching can ask to format the card)." % ("PAL" if pal_camera else "NTSC (59.94)"))
+        if other:
+            say("Use the form for it instead: zv_apply.py %s (the launchers %s '_pal25' in their name)." % (other, "with" if pal_camera else "without"))
+        say("If the selector says otherwise, please send the newest folders in camera_private; --skip-system-check runs the form without this comparison.")
+        raise SystemExit(1)
     elif k == "check":
         say("STOPPED at the read-only check: %s. Nothing was written." % (text or res.get("one_session_stop")))
         say("The check's report is in the session folder (check_s3_report.txt). A camera that holds another open-gate state, or part of one, is")
@@ -413,18 +504,34 @@ def one_session_apply(what, plan, applying, new_state):
         raise SystemExit(1)
     else:
         written = rec.get("done", 0) - (1 if plan[0] == "check" else 0)
+        und = rec.get("undo") or {}
         say("STOPPED at step %d (%s): %s." % (n, k, res.get("one_session_stop") or "see the lines above"))
-        say("The %d step(s) before it are %s, the rest are not. To be sure of the camera's state: cold boot it (battery out for 10 seconds)."
-            % (written, "applied" if applying else "put back"))
-        if new_state:
+        for m, e in enumerate(und.get("steps", []), 1):
+            say("Put back %d (%s): %s." % (m, e.get("step"), e.get("text")))
+        if und.get("complete"):
+            say("The %d step(s) written before it were put back in the same connection: the camera holds what it held before this run." % len(und["steps"]))
+            if any(e.get("step") == "L14" and e.get("text") == "NOTHING WRITTEN" for e in und["steps"]):
+                for line in L14_NOTE:
+                    say(line)
+            say("A cold boot (battery out for 10 seconds) is still the way to be certain of the camera's state.")
+        elif und:
+            say("THE PUT BACK DID NOT COMPLETE: some of the %d step(s) before step %d are still applied. Cold boot the camera now (battery out for 10 seconds)." % (written, n))
+        else:
+            say("The %d step(s) before it are %s, the rest are not. To be sure of the camera's state: cold boot it (battery out for 10 seconds)."
+                % (written, "applied" if applying else "put back"))
+        if new_state and not und.get("complete"):
             say("(To undo the steps that passed without a cold boot: zv_apply.py %s; a step with nothing to undo says NOTHING TO DO.)" % APPLIES[what])
         if k in ("L5", "H5", "B5") and text == "NOTHING WRITTEN":
             say("The sensor step wrote nothing. One cause: the camera is set to PAL (Setup, NTSC/PAL Selector). Its 4K is 25p (drive mode 0x820), not")
             say("the 24p (0x8c0) these steps patch, and its stored records hold the 50 Hz table, so this step finds a record that is neither the stock")
             say("nor its own target. If so, use the PAL launchers (open_gate_apply_4224x2816_pal25, or open_gate_test_real_rows_pal25 for the 3840x2560")
-            say("file). On a PAL camera, zv_apply.py putback4224pal25 --no-screen undoes the steps that passed (the others say NOTHING TO DO); the")
-            say("plain put back stops at its sensor step there. Do not switch the camera between NTSC and PAL to test: that can ask to format the card.")
-        if n > 1:                                    # (with the check first, the first write is the session's second library)
+            if not und.get("complete"):
+                say("file). On a PAL camera, zv_apply.py putback4224pal25 --no-screen undoes the steps that passed (the others say NOTHING TO DO); the")
+                say("plain put back stops at its sensor step there.")
+            else:
+                say("file).")
+            say("Do not switch the camera between NTSC and PAL to test: that can ask to format the card.")
+        if n > 1 and not und:                        # (with the check first, the first write is the session's second library)
             say("If the camera does not take a second library in one session: cold boot it and run this again with --replug.")
     say("Please send the newest folders in camera_private.")
     raise SystemExit(1)
@@ -443,6 +550,8 @@ def main():
     ap.add_argument("--hevc", action="store_true", help="with an open-gate apply or put back: also the HEVC step (H19 / H20: the menu entry XAVC S 4K 25p 100M 4:2:0 8-bit records HEVC 4:2:0 10-bit; "
                                                         "it ran on a PAL camera with the default state) in the same session. Put back an apply made with --hevc with --hevc")
     ap.add_argument("--selftest", action="store_true", help="each step's self-test on the simulated camera, then the whole plan as one simulated session; nothing is sent")
+    ap.add_argument("--no-auto-putback", action="store_true", help="one session only: if a step of an apply stops, do NOT put back the steps written before it (the behaviour before 2026-12-05)")
+    ap.add_argument("--skip-system-check", action="store_true", help="do not compare the camera's system (NTSC / PAL), as the read-only check shows it, with the form's sensor step")
     ap.add_argument("--replug", action="store_true", help="the old way: each step in its own USB session, with an unplug and replug of the cable in between "
                                                           "(and the newest SAVED check must say READY). Without it every step goes in ONE USB session, "
                                                           "after the read-only check in the same session (since 2026-11-29)")
@@ -518,8 +627,16 @@ def main():
         say("  %d. %s  %s  (library %s...)" % (n, k, zv_run.WRITE_STEPS[k][2] if k in zv_run.WRITE_STEPS else CHECK_WHAT, zv_run.PINS[k][1][:16]))
     if closing and movie:
         say("  then one read-only session (dump) in movie mode: on the A7S III it corrected the glitchy live view after the apply. Nothing is written in it.")
+    undo = undo_map(plan) if applying and not a.replug and not a.no_auto_putback else {}
+    gate = system_gate(plan, a.what) if plan[0] == "check" and not a.skip_system_check else None
+    if undo:
+        say("  If a step stops: the steps written before it are put back in the same session, newest first (%s). --no-auto-putback: leave them."
+            % " ".join(undo[k] for k in reversed(plan) if k in undo))
+    if gate and any(k in NTSC_SENSOR + PAL_SENSOR for k in plan):
+        say("  The read-only check also reads the camera's system: this form is for a camera set to %s, and stops before any write on the other."
+            % ("PAL" if any(k in PAL_SENSOR for k in plan) else "NTSC (59.94)"))
     if a.dry_run or a.selftest:
-        return offline("--dry-run" if a.dry_run else "--selftest", plan, one=not a.replug)
+        return offline("--dry-run" if a.dry_run else "--selftest", plan, one=not a.replug, undo=undo, gate=gate)
     chk = last_check()
     if applying and a.replug and (chk is None or not chk[1]):
         raise SystemExit("The newest saved read-only check %s. Run the check first and get VERDICT READY (or leave out --replug: the check then "
@@ -583,7 +700,7 @@ def main():
     if input("Type YES to write to the camera's memory: ").strip() != "YES":
         raise SystemExit("Not confirmed. Nothing was sent.")
     if not a.replug:
-        one_session_apply(a.what, plan, applying, new_state)
+        one_session_apply(a.what, plan, applying, new_state, undo=undo, gate=gate)
     for n, k in enumerate(steps if a.replug else (), 1):
         if not wait_for_drive(n == 1):
             raise SystemExit("The camera did not show up as a USB drive. Stopped before step %d (%s)." % (n, k))

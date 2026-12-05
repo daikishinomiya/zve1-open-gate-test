@@ -309,6 +309,8 @@ def check_result(data):
           "avcam_stock": count(r"^av .*  STOCK$"), "avcam_target": count(r"^av .*  TARGET$"), "avcam_other": count(r"^av .*  OTHER$"),
           "avcam_guards": [ln for ln in lines if ln.startswith("guard ")], "problem_lines": [ln for ln in lines if ln.startswith("!!")],
           "pages": len(pages)}
+    # the stored record of mode 0x8c0 as read, when it is neither stock nor target (the helper prints it): zv_apply reads the camera's system from it
+    s3["stored_record_hex"] = next((ln.split(" ", 2)[2].strip() for ln in lines if ln.startswith("other stored_record ")), None)
     state = coherent_state(lines, s3)
     s3["state"] = state or "not_ready"
     s3["ready"] = state in ("stock", "applied")

@@ -103,6 +103,15 @@ One ZV-E1, firmware 2.02, macOS, kit version 2 (`8feaae7`): `check_readonly` sai
 
 Nothing in this kit writes to the camera's firmware or to its settings.
 
+## Two guards on the computer side (2026-12-05)
+
+Both are in the scripts on the computer only: no library, design or pin changed. **Checked offline on the kit's simulated camera (`tests/test_host_guards.py`, and the one-session self-test that runs before every apply); not run on a camera yet.** They work in the one-connection apply (the default), not with `--replug`.
+
+- **The camera's system is read before anything is written.** The read-only check at the start of an apply already reads the stored record of drive mode `0x8c0`. On a 59.94 (NTSC) camera the 70 bytes the sensor step patches hold the 59.94 values; on a PAL camera 44 of them differ (issue #14). An NTSC form on a PAL camera, or a `_pal25` form on an NTSC camera, now stops at that check and says which form to use. Before, it stopped at the sensor step, with the raw write buffer (and for 4224 × 2816 the planes) already written (issues #5 and #14). If the check cannot tell, the apply goes on as before. `--skip-system-check` turns the comparison off.
+- **A stopped apply puts back what it wrote.** If a step is not done, the steps this session wrote before it are put back in the same USB connection, newest first, with the kit's own put-back libraries (for `open_gate_apply`: `C20 S17 M20 L17 L6 L14`, the order of `open_gate_putback`). Steps that said NOTHING TO DO were applied before the session and are left alone. Nothing is put back after a step whose own undo did not complete, or when the camera stops answering: then a cold boot is the answer, as before. `--no-auto-putback` gives the earlier behaviour.
+
+**Power Save.** Set *Setup > Power Setting Option > Power Save Start Time* to **Off** while a state is applied. Waking from power save is reported (by OpenGate Studio, for this body and the A7S III) to leave the same mixed state as the power switch: sensor side stock, encoder side still applied. Not checked on a camera with this kit.
+
 ## Before you start
 
 1. The camera's menu must show **Ver. 2.02** (Setup, Setup Option, Version). On any other version, stop and tell us the version.

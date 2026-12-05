@@ -152,28 +152,33 @@ def point_at(R, lib, sim=None):
         sim.rules = rules
 
 
-def body(session, camera, plan, libs, ad, sim=None, first_clear=None, judge=None):
-    """The whole plan in this one service session. libs: {key: bytes}. judge(step, facts) overrides ad.judge (offline tests)."""
+def body(session, camera, plan, libs, ad, sim=None, first_clear=None, judge=None, undo=None):
+    """The whole plan in this one service session. libs: {key: bytes}. judge(step, facts) overrides ad.judge (offline tests).
+    undo: {apply key: put-back step} (its libraries are in libs too). When a step is judged not done (and its own undo completed), the
+    steps this session wrote before it are put back in the same connection, newest first, so a refused step does not leave half a state.
+    A step that said NOTHING TO DO was applied before this session and is left alone. Nothing is put back after an exception or a hard stop."""
     R, c = ad.R, ad.c
     judge = judge or ad.judge
     rec = session.results["one_session"] = {"plan": [ad.key(s) for s in plan], "steps": [], "done": 0, "soft_refused": [], "stopped_at": None}
-    clear = first_clear
-    for n, step in enumerate(plan, 1):
+    state = {"clear": first_clear}
+
+    def one(n, total, step, entries, word, mark):
         k = ad.key(step)
         lib = libs[k]
         ad.prepare(step)                                  # the runner's globals for this step (WHICH, LEVEL, LIB, check_result ...)
         point_at(R, lib, sim)
-        R.CLEAR_SHA = clear
+        R.CLEAR_SHA = state["clear"]
         session.say("")
         session.say("=" * 78)
-        session.say("Step %d of %d: %s, %s" % (n, len(plan), k, ad.what(step)))
+        session.say("%s %d of %d: %s, %s" % (word, n, total, k, ad.what(step)))
         ss = StepSession(session, k)
         entry = {"step": k, "what": ad.what(step), "sha256": ad.pin(step), "ok": False, "text": "not run"}
-        rec["steps"].append(entry)
+        entries.append(entry)
         try:
             R.body_run(ss, camera, lib)
         except BaseException:
-            rec["stopped_at"] = n
+            if mark:
+                rec["stopped_at"] = n
             entry["text"] = "stopped in its session: see the lines above"
             raise
         finally:
@@ -184,16 +189,39 @@ def body(session, camera, plan, libs, ad, sim=None, first_clear=None, judge=None
                 session.results["which"] = k
         facts = ct6.get("result")
         if not facts:
-            rec["stopped_at"] = n
-            raise c.StopTest("step %d (%s): no result was read%s; the steps after it were not sent"
-                             % (n, k, " (the camera may not load a second library in one session: use the replug mode)" if n > 1 else ""))
+            if mark:
+                rec["stopped_at"] = n
+            raise c.StopTest("%s %d (%s): no result was read%s; the steps after it were not sent"
+                             % (word.lower(), n, k, " (the camera may not load a second library in one session: use the replug mode)" if n > 1 or not mark else ""))
         for extra in [x for x in facts if x.startswith("_")]:
             facts.pop(extra)
         ad.report(ss, facts, k)
         ok, text, hard = judge(step, facts)
         entry.update(ok=ok, text=text)
-        session.say("Step %d of %d: %s" % (n, len(plan), text))
-        clear = facts.get("sha256")
+        session.say("%s %d of %d: %s" % (word, n, total, text))
+        state["clear"] = facts.get("sha256")
+        return k, ok, text, hard
+
+    def roll_back(n):
+        """Put back what this session wrote before step n. Returns the words for the stop message."""
+        back = [undo[e["step"]] for e in reversed(rec["steps"][:n - 1]) if e.get("ok") and e.get("text") != "NOTHING TO DO" and undo.get(e["step"])]
+        if not back:
+            return ""
+        session.say("")
+        session.say("Step %d is not done: putting back the %d step(s) this session wrote before it, in the same connection (%s)." % (n, len(back), " ".join(ad.key(b) for b in back)))
+        und = rec["undo"] = {"plan": [ad.key(b) for b in back], "steps": [], "complete": False}
+        try:
+            for m, b in enumerate(back, 1):
+                kb, ok, text, _ = one(m, len(back), b, und["steps"], "Put back", False)
+                if not ok:
+                    return "; the put back of the steps before it stopped at %s (%s)" % (kb, text)
+        except c.StopTest as exc:
+            return "; the put back of the steps before it stopped (%s)" % exc
+        und["complete"] = True
+        return "; the %d step(s) written before it were put back" % len(back)
+
+    for n, step in enumerate(plan, 1):
+        k, ok, text, hard = one(n, len(plan), step, rec["steps"], "Step", True)
         if ok:
             rec["done"] += 1
             continue
@@ -202,7 +230,8 @@ def body(session, camera, plan, libs, ad, sim=None, first_clear=None, judge=None
             session.say("(%s may refuse: the session goes on)" % k)
             continue
         rec["stopped_at"] = n
-        raise c.StopTest("step %d (%s): %s; the steps after it were not sent" % (n, k, text))
+        note = roll_back(n) if undo and not hard else ""
+        raise c.StopTest("step %d (%s): %s; the steps after it were not sent%s" % (n, k, text, note))
     session.say("")
     session.say("All %d steps in one connection: %s" % (len(plan), " ".join(ad.key(s) for s in plan)))
 
@@ -218,7 +247,7 @@ def libraries(plan, ad):
     return out
 
 
-def simulate(plan, libs, ad, files=None, fault=None, judge=None, run_helper=None):
+def simulate(plan, libs, ad, files=None, fault=None, judge=None, run_helper=None, undo=None):
     """The whole plan on the kit's simulated camera; nothing leaves the PC. run_helper(data) -> (result bytes, how) overrides the camera's
     helper for this run (a kit's synthetic READY check, say). Returns (session, sim, stopped)."""
     R, c = ad.R, ad.c
@@ -232,7 +261,7 @@ def simulate(plan, libs, ad, files=None, fault=None, judge=None, run_helper=None
         try:
             if run_helper is not None:
                 R.run_helper = run_helper
-            R.service_session(session, sim, lambda cam: body(session, cam, plan, libs, ad, sim=sim, judge=judge), libs[ad.key(plan[0])])
+            R.service_session(session, sim, lambda cam: body(session, cam, plan, libs, ad, sim=sim, judge=judge, undo=undo), libs[ad.key(plan[0])])
         except c.StopTest as exc:
             stopped = str(exc)
         finally:
@@ -250,7 +279,7 @@ def flow_judge(ad, sim):
     return j
 
 
-def selftest(plan, libs, ad, run_helper=None):
+def selftest(plan, libs, ad, run_helper=None, undo=None):
     """The session's own checks on the simulated camera. Returns (passed lines, problems)."""
     R, c = ad.R, ad.c
     good, bad = [], []
@@ -276,7 +305,7 @@ def selftest(plan, libs, ad, run_helper=None):
             return holder["sim"]
         ad.make_sim = capture
         try:
-            s, sim, stopped = simulate(plan, libs, ad, files=kw.get("files"), fault=kw.get("fault"), judge=j, run_helper=run_helper)
+            s, sim, stopped = simulate(plan, libs, ad, files=kw.get("files"), fault=kw.get("fault"), judge=j, run_helper=run_helper, undo=kw.get("undo"))
         finally:
             ad.make_sim = R_make
         return s, sim, stopped
@@ -296,9 +325,29 @@ def selftest(plan, libs, ad, run_helper=None):
             s, sim, stopped = run(judge=fail)
             check(bool(stopped) and sent(s).count("SET_FILE2") == stop_at + 1,
                   "a step that is not done (step %d): the session stops there; the %d libraries after it are never sent" % (stop_at + 1, n - stop_at - 1))
+        last = next((i for i in range(n - 1, 0, -1) if keys[i] not in ad.soft), None)
+        back = [undo[k] for k in reversed(keys[:last or 0]) if undo and undo.get(k)]
+        if back:                                          # the last step refusing, with the put-back map: what was written before it goes back, newest first
+            fail = lambda step, facts: (False, "refused (test)", False) if ad.key(step) == keys[last] else (True, "done (test)", False)
+            s, sim, stopped = run(judge=fail, undo=undo)
+            und = s.results.get("one_session", {}).get("undo") or {}
+            check(bool(stopped) and und.get("complete") and und.get("plan") == [ad.key(x) for x in back] and sent(s).count("SET_FILE2") == last + 1 + len(back)
+                  and "were put back" in stopped,
+                  "a step that is not done (step %d), with the put-back map: the %d step(s) written before it are put back in the same session, newest first (%s)"
+                  % (last + 1, len(back), " ".join(ad.key(x) for x in back)))
+            both = lambda step, facts: (False, "refused (test)", False) if ad.key(step) in (keys[last], ad.key(back[0])) else (True, "done (test)", False)
+            s, sim, stopped = run(judge=both, undo=undo)
+            und = s.results.get("one_session", {}).get("undo") or {}
+            check(bool(stopped) and und.get("complete") is False and sent(s).count("SET_FILE2") == last + 2 and "stopped at" in stopped,
+                  "a put back that is itself not done: the put back stops there and says so")
+            idle = lambda step, facts: (False, "refused (test)", False) if ad.key(step) == keys[last] else (True, "NOTHING TO DO", False)
+            s, sim, stopped = run(judge=idle, undo=undo)
+            check(bool(stopped) and "undo" not in s.results.get("one_session", {}) and sent(s).count("SET_FILE2") == last + 1,
+                  "steps that had nothing to do (applied before this session) are not put back")
         hard = lambda step, facts: (False, "undo incomplete (test)", True) if ad.key(step) == keys[0] else (True, "done (test)", False)
-        s, sim, stopped = run(judge=hard)
-        check(bool(stopped) and sent(s).count("SET_FILE2") == 1, "an undo that did not complete in step 1: stops, nothing more sent")
+        s, sim, stopped = run(judge=hard, undo=undo)
+        check(bool(stopped) and sent(s).count("SET_FILE2") == 1 and "undo" not in s.results.get("one_session", {}),
+              "an undo that did not complete in step 1: stops, nothing more sent (no put back is tried after it)")
         softs = [i for i in range(n) if keys[i] in ad.soft]
         if softs:
             i = softs[0]
@@ -363,43 +412,45 @@ def known_libs(plan, ad):
     return {ad.pin(s): ad.key(s) for s in plan if ad.pin(s)}
 
 
-def run_live(plan, libs, ad, firmware, first_clear=None, connect=None, record=None):
+def run_live(plan, libs, ad, firmware, first_clear=None, connect=None, record=None, undo=None):
     """The real session. Returns its results (results['one_session'] per step, results['folder']).
     connect(session) -> inner driver; default ct1_stage2_service.connect (finds the camera, switches it to service mode)."""
     R, c = ad.R, ad.c
     if firmware != c.EXPECTED_FIRMWARE:
         raise SystemExit("This is only for firmware %s. Nothing was sent." % c.EXPECTED_FIRMWARE)
-    for step in plan:
+    back = [b for b in (undo or {}).values() if b]
+    for step in list(plan) + back:
         ad.prepare(step)
         ad.offline_checks(step, libs[ad.key(step)])
-    good, bad = selftest(plan, libs, ad)                 # the flow must pass on the simulated camera on the day, before the real one
+    good, bad = selftest(plan, libs, ad, undo=undo)              # the flow must pass on the simulated camera on the day, before the real one
     if bad:
         raise SystemExit("The one-session self-test failed (%s). Nothing was sent." % "; ".join(bad))
     import ct1_stage2_service as service
     ad.prepare(plan[0])
     known_before = dict(R.KNOWN_LIBS) if hasattr(R, "KNOWN_LIBS") else None
     if known_before is not None:                         # for this session only: a library of this plan left by a cut-off session
-        R.KNOWN_LIBS.update(known_libs(plan, ad))         # is deleted and the session goes on (as fx2_batch.py does)
+        R.KNOWN_LIBS.update(known_libs(list(plan) + back, ad))        # is deleted and the session goes on (as fx2_batch.py does)
     try:
-        return _live(plan, libs, ad, firmware, first_clear, connect, record, service)
+        return _live(plan, libs, ad, firmware, first_clear, connect, record, service, undo)
     finally:
         if known_before is not None:
             R.KNOWN_LIBS.clear()
             R.KNOWN_LIBS.update(known_before)
 
 
-def _live(plan, libs, ad, firmware, first_clear, connect, record, service):
+def _live(plan, libs, ad, firmware, first_clear, connect, record, service, undo=None):
     R, c = ad.R, ad.c
     with c.Session(ad.name, test="CT6") as session:
         session.results.update(firmware_shown_on_camera=firmware, plan=[ad.key(s) for s in plan],
-                               libraries={ad.key(s): ad.pin(s) for s in plan}, **(record or {}))
+                               libraries={ad.key(s): ad.pin(s) for s in plan},
+                               put_back_if_a_step_refuses={ad.key(a): ad.key(b) for a, b in (undo or {}).items() if b}, **(record or {}))
         try:
             inner = (connect or service.connect)(session)
         except c.StopTest as exc:
             session.results["one_session_stop"] = "before the first step: %s" % exc
             raise
         try:
-            R.service_session(session, inner, lambda cam: body(session, cam, plan, libs, ad, first_clear=first_clear), libs[ad.key(plan[0])])
+            R.service_session(session, inner, lambda cam: body(session, cam, plan, libs, ad, first_clear=first_clear, undo=undo), libs[ad.key(plan[0])])
         except c.StopTest as exc:
             session.results["one_session_stop"] = str(exc)
             raise
