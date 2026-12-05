@@ -103,6 +103,15 @@ One ZV-E1, firmware 2.02, macOS, kit version 2 (`8feaae7`): `check_readonly` sai
 
 Nothing in this kit writes to the camera's firmware or to its settings.
 
+## A Mac app for a PAL ZV-E1 (2026-12-05)
+
+`macos/app/build.sh` builds `ZVE1 Open Gate.app` into `~/Applications` with the Command Line Tools' `swiftc` (run `macos/setup.command`
+first). The app is a window in front of the same tools: Apply, Put back and Check camera start `zv_apply.py` / `zv_run.py` with the
+arguments of the `zve1_pal_*` launchers and show what they print; Dry run sends nothing. Admin rights are asked by `sudo` itself: with
+Touch ID switched on for sudo (the line `auth sufficient pam_tid.so` in `/etc/pam.d/sudo_local`, which the app offers to add, once, with
+the password) that is a fingerprint, otherwise a password dialog. The app does not read the password, and it sends nothing of its own to
+the camera. The dry runs were checked; the Touch ID prompt and a live run from the app have not been run on a camera yet.
+
 ## Two guards on the computer side (2026-12-05)
 
 Both are in the scripts on the computer only: no library, design or pin changed. **Checked offline on the kit's simulated camera (`tests/test_host_guards.py`, and the one-session self-test that runs before every apply); not run on a camera yet.** They work in the one-connection apply (the default), not with `--replug`.
